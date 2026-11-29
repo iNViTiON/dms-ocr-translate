@@ -26,6 +26,16 @@ It started as a fork of the **OCR Scanner** plugin by Loc Huynh
 - Three sources: **Capture** a screen region, scan the **Clipboard** image, or **Open image** (PNG, JPEG, WebP or
   BMP). Bar icon shortcuts: middle-click captures, right-click scans the clipboard, and dropping an
   image file (SVG too) or an image URL on the icon scans it.
+- **How far it goes by itself**: a slider under the image, for all of those sources. **Image** only shows the
+  picture (Scan reads it), **Read** reads it, **Translate** reads and translates. Typed or pasted text isn't affected:
+  it follows *Translate while typing*.
+- **QR codes**: reading an image looks for QR codes first, with [zbar](https://github.com/mchehab/zbar)'s `zbarimg`
+  (about 0.2 s for a screenshot), and starts Tesseract only when there is none, to save power. A setting runs both at
+  once instead: text is ready that much sooner, and Tesseract is stopped when a code turns up. With a code, the window
+  shows its content (Copy, and Open link for web links). **Text**, next to Stop, reads the whole image with Tesseract
+  anyway and goes on to translate it if the slider says so; switching back and forth after that runs nothing again.
+  UTF-8 codes (Thai too) are read as bytes, since zbar's own charset guess takes them for Shift-JIS; Shift-JIS codes
+  still work.
 - **Recognition languages per session**: the settings hold the default list; a picker in the window adds or removes
   languages until the shell restarts or you press Reset. Fewer languages scan faster: Tesseract runs every selected
   model, and a dozen languages take 10-30 s.
@@ -44,8 +54,8 @@ It started as a fork of the **OCR Scanner** plugin by Loc Huynh
   back to the first recognition language; pick From for other languages.
 - **Streams**: the translation appears as the model writes it. The box follows the end of the text, unless you scroll
   up to read an earlier part.
-- **Translates by itself** after every scan, and 1.2 s after you stop typing or pasting in the text box (both can be
-  turned off). A newer request always stops the running one first.
+- **Translates by itself** after a scan (slider at Translate), and 1.2 s after you stop typing or pasting in the text
+  box (can be turned off). A newer request always stops the running one first.
 - **Long text** goes in pieces of up to 900 characters, one request each. Each piece is cached, so editing one line of
   a long text translates only that piece again.
 - **Stop** button for everything running (scan, translation, a pending capture), and a **maximize** button for long
@@ -56,7 +66,8 @@ It started as a fork of the **OCR Scanner** plugin by Loc Huynh
 
 - DankMaterialShell 2.0 or newer (Dux Shell, `requires_dms` in `plugin.json`), on Wayland. For DMS 1.x use the commit `ba34bd3` or older.
 - `tesseract` with the language data you need, `wl-clipboard` (`wl-paste`), `file`, and `procps` (`pkill`).
-  For SVG files, `rsvg-convert` (librsvg) or ImageMagick.
+  For SVG files, `rsvg-convert` (librsvg) or ImageMagick. For QR codes, `zbarimg` (zbar); without it images are read
+  as text only. `iconv` (glibc) tells UTF-8 codes from Shift-JIS ones.
 - For translation, an Ollama-compatible server on `http://localhost:11434` (changeable in the settings):
   - Ollama: `ollama pull translategemma:4b`. Other models work too, but the prompt is written for TranslateGemma.
   - or [Local LLM NPU Translator](https://github.com/iNViTiON/local-llm-npu-translator) on an Intel NPU. Its model
@@ -88,6 +99,7 @@ environment.systemPackages = with pkgs; [
   file
   procps
   librsvg
+  zbar
 ];
 ```
 
@@ -106,7 +118,7 @@ binds {
 }
 ```
 
-**Updating**: DMS keeps `Translator.js` loaded for the whole session, so after an update run `dms restart`. A plugin
+**Updating**: DMS keeps `Translator.js` and `QrCodes.js` loaded for the whole session, so after an update run `dms restart`. A plugin
 reload (`dms ipc call plugins reload ocrTranslate`) only picks up changes to the `.qml` files.
 
 ## Settings
@@ -116,12 +128,13 @@ reload (`dms ipc call plugins reload ocrTranslate`) only picks up changes to the
 | Recognition languages | `eng` | Tesseract languages to scan with; the window can change them for the session |
 | Auto-copy to clipboard | on | copy after a scan |
 | Remove spaces inside Thai words | on | see Thai above; real spaces between Thai phrases are removed too |
+| Read text and QR codes at the same time | off | off: Tesseract waits until no QR code was found (saves power); on: text ~0.2 s sooner |
 | Server | `http://localhost:11434` | Ollama-compatible server |
 | Model | `translategemma:4b` | listed from the server |
 | Translate into | English | also changeable in the window |
-| Translate after every scan | on | |
+| After a capture or an image | 3 | 1 image only, 2 read (QR codes, else text), 3 read and translate; also the slider in the window. Replaces *Translate after every scan* (off becomes 2) |
 | Translate while typing | on | 1.2 s after the last change |
-| Auto-copy | Translation | which text auto-copy copies when translating after every scan |
+| Auto-copy | Translation | which text auto-copy copies after a scan that is translated; a QR code's content is copied as is |
 
 The prompt is TranslateGemma's template from Ollama's library. A `prompt` key in the plugin's settings overrides it
 (placeholders `{source}`, `{source_code}`, `{target}`, `{target_code}`, `{text}`); there is no field for it in the
@@ -129,9 +142,12 @@ settings page yet.
 
 ## How it works
 
-- `OCRWidget.qml`: the bar icon and the window. Tesseract runs through a small shell wrapper that returns its error
-  output too (DMS passes back only a command's standard output and exit code) and records its process id, so a scan
-  can be stopped.
+- `OCRWidget.qml`: the bar icon and the window. A scan is one small shell script: it runs `zbarimg` (QR codes only)
+  and then Tesseract when no code was found (or both at once, stopping Tesseract when a code turns up), returns
+  Tesseract's error output too (DMS passes back only a command's standard output and exit code), and records its
+  process id, so a scan can be stopped.
+- `QrCodes.js`: splits `zbarimg`'s output into codes. It reads the codes as raw bytes (`-Sqrcode.binary`), and when
+  they hold newlines, cuts them apart with the lengths from its `--xml` output.
 - `Translator.js`: the translation client, ported from Llama Franca: `POST /api/chat` with `stream: true`,
   TranslateGemma's prompt, `temperature: 0` and a length cap, read line by line while the answer arrives. It also holds
   the language list, the Thai spacing fix, the text splitting and the script detection.

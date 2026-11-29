@@ -9,13 +9,14 @@ import qs.Modules.Plugins
 import qs.Modals.FileBrowser
 import "./shared"
 import "./Translator.js" as Translator
+import "./QrCodes.js" as QrCodes
 
 PluginComponent {
     id: pluginRoot
 
     popoutWidth: 1180
-    // Room for the scanner, the three columns and the buttons under them; the content scrolls if the screen is smaller.
-    popoutHeight: (pluginData.showHints ?? true) ? 720 : 640
+    // Room for the scanner, the three columns and the buttons and slider under them; the content scrolls if the screen is smaller.
+    popoutHeight: (pluginData.showHints ?? true) ? 776 : 696
     // The picture/text boxes: shorter while the language picker is open, so the buttons under them stay in view;
     // the translation alone gets most of the window when it is maximized.
     property bool outputMaximized: false
@@ -47,6 +48,36 @@ PluginComponent {
 
     // Translation (see Translator.js). Settings come from OCRSettings.qml.
     property string scanError: ""
+
+    // How far a capture or an opened image goes by itself (the slider under the image): 1 shows the image,
+    // 2 also reads it (QR codes, else the text), 3 also translates the text. Typed or pasted text doesn't
+    // depend on it: it follows "Translate while typing". Before the slider, "Translate after every scan" off meant 2.
+    readonly property int autoLevel: {
+        const level = Number(pluginData.autoLevel ?? (pluginData.translateAfterScan === false ? 2 : 3));
+        return level >= 1 && level <= 3 ? Math.round(level) : 3;
+    }
+    readonly property var autoLevelNames: ["Image", "Read", "Translate"]
+    readonly property var autoLevelHelp: [
+        "Shows the image. Scan reads it.",
+        "Reads QR codes, else the text.",
+        "Reads and translates the text."
+    ]
+
+    function setAutoLevel(level) {
+        if (level !== autoLevel) pluginService.savePluginData(pluginRoot.pluginId, "autoLevel", level);
+    }
+
+    // QR codes in the current image (their texts), kept apart from resultText, which feeds the translation.
+    property var qrCodes: []
+    // The window shows the QR codes instead of the text and the translation.
+    property bool qrMode: false
+    // What has been read from the current image: imageRead once QR codes or text were looked for, textRead
+    // once Tesseract has read it. With QR codes found, Tesseract only runs when switching to Text.
+    property bool imageRead: false
+    property bool textRead: false
+    // Temporary files of the current image (a download, a converted SVG): deleted when it is replaced, so
+    // Scan and Re-scan still find them.
+    property var imageFiles: []
 
 
     // Recognition languages for this session only. null = the default list from the settings.
@@ -101,7 +132,6 @@ PluginComponent {
     readonly property string serverUrl: pluginData.serverUrl || Translator.DEFAULT_URL
     readonly property string modelName: pluginData.model || Translator.DEFAULT_MODEL
     readonly property string promptTemplate: pluginData.prompt || Translator.DEFAULT_PROMPT
-    readonly property bool translateAfterScan: pluginData.translateAfterScan ?? true
     readonly property string copyWhich: pluginData.copyWhich || "translation"
     // "" = take the source language from the OCR language.
     readonly property string fromCode: pluginData.sourceLang || ""
@@ -176,28 +206,80 @@ PluginComponent {
         onTriggered: pluginRoot.translateNow(false, false)
     }
 
-    // Scan the current image again, e.g. after editing the text by hand.
-    // Tesseract is running (as opposed to waiting for a screenshot or the clipboard).
+    // The scan script is running (as opposed to waiting for a screenshot or the clipboard).
     property bool ocrRunning: false
     property int scanSeq: 0
     property string ocrPidFile: ""
-    property var ocrCleanup: []
 
-    // Stop the Tesseract run that is going, e.g. because the languages changed and it is scanned again.
+    // Stop the scan that is going (zbarimg and Tesseract), e.g. because the languages changed and it is scanned again.
     function stopOcr() {
         if (!ocrRunning || ocrPidFile === "") return;
         Proc.runCommand("ocr-stop-" + scanSeq,
             ["sh", "-c", 'p=$(cat "$1" 2>/dev/null); [ -n "$p" ] && { pkill -P "$p"; kill "$p"; }; rm -f "$1"', "sh", ocrPidFile], null, 0);
     }
 
-    // Re-scan also works while a scan is running: the running one is stopped and its result dropped.
+    // Scan reads an image that hasn't been read yet (QR codes, else the text); Re-scan reads its text again,
+    // e.g. with other languages. Also works while a scan is running: the running one is stopped and its result dropped.
     function rescan() {
         if (sourceImage === "" || (isScanning && !ocrRunning)) return;
-        const cleanup = ocrRunning ? ocrCleanup : [];
         stopOcr();
-        isScanning = true;
-        scanSeconds = 0;
-        runTesseract(sourceImage, true, cleanup);
+        readImage(!imageRead, true);
+    }
+
+    // A new picture replaces the old one together with everything read from it: QR codes, text and translation.
+    // setImage("", []) empties the window.
+    function setImage(path, files) {
+        if (ocrRunning) {
+            stopOcr();
+            scanSeq++; // the old image's answer is dropped
+            ocrRunning = false;
+        }
+        const keep = files || [];
+        const old = imageFiles.filter(f => f !== path && keep.indexOf(f) < 0);
+        if (old.length > 0) Proc.runCommand("ocr-cleanup", ["rm", "-f"].concat(old), null, 0);
+        imageFiles = keep;
+        sourceImage = path;
+        imageTrigger++;
+        qrCodes = [];
+        qrMode = false;
+        imageRead = false;
+        textRead = false;
+        lastScanLang = "";
+        scanError = "";
+        editTimer.stop();
+        languageTimer.stop();
+        cancelTranslation();
+        resultText = "";
+        translatedText = "";
+        lastTranslateKey = "";
+        translateError = "";
+        translateInfo = "";
+    }
+
+    // Every image source ends here (Capture, Clipboard, Open image, a drop on the pill), and goes as far as the
+    // slider says. skipAutoCopy: the clipboard image's text doesn't replace the clipboard it was read from.
+    function loadImage(path, files, skipAutoCopy) {
+        setImage(path, files);
+        if (autoLevel >= 2) {
+            readImage(true, skipAutoCopy === true);
+        } else {
+            isScanning = false;
+            isAutoScanning = false;
+            ToastService.showInfo("Image loaded. Press Scan to read it.");
+        }
+    }
+
+    // The Text | QR codes switch. Text reads the image's text the first time (then translates it if the slider
+    // goes that far); after that both views are kept, so switching runs nothing.
+    function setQrMode(on) {
+        if (on) {
+            if (qrCodes.length === 0) return;
+            outputMaximized = false;
+            qrMode = true;
+            return;
+        }
+        qrMode = false;
+        if (!textRead && sourceImage !== "" && !isScanning) readImage(false, false);
     }
 
     // Stop the translation that is running: the request is aborted (the server stops generating when the
@@ -220,7 +302,6 @@ PluginComponent {
         cancelTranslation();
         if (ocrRunning) {
             stopOcr();
-            if (ocrCleanup.length > 0) Proc.runCommand("ocr-cleanup", ["rm", "-f"].concat(ocrCleanup), null, 0);
             scanSeq++; // the stopped run's answer is dropped
             ocrRunning = false;
         }
@@ -328,9 +409,8 @@ PluginComponent {
                         ["file", "--mime-type", "-b", tempImage],
                         (checkOut, checkCode) => {
                             if (checkCode === 0 && checkOut.trim().startsWith("image/")) {
-                                isScanning = true;
                                 isAutoScanning = true;
-                                runTesseract(tempImage, true);
+                                loadImage(tempImage, [], true);
                             } else {
                                 scanError = "The clipboard has no image. Copy an image first (a screenshot, or Copy Image in a browser).";
                                 ToastService.showError(scanError);
@@ -400,9 +480,7 @@ PluginComponent {
                 if (!capturing) return; // stopped meanwhile
                 capturing = false;
                 if (exitCode === 0) {
-                    sourceImage = tempPath;
-                    imageTrigger++;
-                    runTesseract(tempPath);
+                    loadImage(tempPath, []);
                     pluginRoot.triggerPopout();
                 } else {
                     isScanning = false;
@@ -457,19 +535,13 @@ PluginComponent {
             if (path.toLowerCase().endsWith(".svg")) {
                 convertSvgToPng(path, function(convertedPath, toClean) {
                     if (convertedPath) {
-                        sourceImage = convertedPath;
-                        imageTrigger++;
-                        isScanning = true;
-                        runTesseract(convertedPath, false, toClean);
+                        loadImage(convertedPath, toClean);
                     } else {
                         ToastService.showError("Failed to convert SVG to PNG. Install rsvg-convert or imagemagick.");
                     }
                 }, isTemp);
             } else {
-                sourceImage = path;
-                imageTrigger++;
-                isScanning = true;
-                runTesseract(path, false, isTemp ? [path] : []);
+                loadImage(path, isTemp ? [path] : []);
             }
         };
 
@@ -495,15 +567,39 @@ PluginComponent {
     // languages selected, and that showed up as "Tesseract failed".
     readonly property int tesseractTimeoutMs: 180000
     readonly property string textMarker: "@@OCR-TEXT@@"
+    readonly property string qrMarker: "@@OCR-QR@@"
+    readonly property string qrDataMarker: "@@OCR-QR-DATA@@"
 
-    // DMS gives a command's stdout and exit code only, so this prints Tesseract's stderr first, then
-    // the marker, then the recognized text.
-    // $3 is a file that gets this shell's pid, so a scan that is replaced can be stopped (stopOcr).
-    readonly property string tesseractScript:
-        'out=$(mktemp) && err=$(mktemp) || exit 1; ' +
-        'cleanup() { rm -f "$out" "$err" "$3"; }; trap cleanup EXIT; echo $$ > "$3"; ' +
-        'tesseract "$1" - -l "$2" >"$out" 2>"$err"; rc=$?; ' +
-        'cat "$err"; printf "\\n' + textMarker + '\\n"; cat "$out"; exit "$rc"'
+    // Read text and QR codes at the same time (a setting, off by default): text is ready ~0.2 s sooner, but an
+    // image with a QR code has Tesseract started for nothing.
+    readonly property bool parallelScan: pluginData.parallelScan ?? false
+
+    // Arguments: image, Tesseract languages, a file that gets this shell's pid (so a scan that is replaced can be
+    // stopped, see stopOcr), 1 to look for QR codes first, and 1 to run Tesseract next to that.
+    // With QR codes wanted, zbarimg (QR only, ~0.2 s for a screenshot) runs first, and Tesseract (1-30 s) only
+    // when it finds none, which saves power. In parallel, Tesseract starts at once and is stopped when zbarimg finds
+    // a code. Tesseract is a direct child of this shell either way, so stopOcr's pkill -P reaches it.
+    // zbarimg missing or failing just leaves the text.
+    // DMS gives a command's stdout and exit code only, so for text this prints Tesseract's stderr, the marker, then
+    // the text. For QR codes: the marker, zbarimg's --xml output when there is more than one line (see QrCodes.js),
+    // the data marker, then the codes' bytes. Bytes that aren't UTF-8 (Shift-JIS, say) are read again with zbar's
+    // charset conversion instead.
+    readonly property string scanScript: [
+        'img=$1; lang=$2; pidf=$3; withqr=$4; parallel=$5',
+        'out=$(mktemp) && err=$(mktemp) && qrf=$(mktemp) || exit 1',
+        'cleanup() { rm -f "$out" "$err" "$qrf" "$pidf"; }; trap cleanup EXIT; echo $$ > "$pidf"',
+        '[ "$withqr" = 1 ] && command -v zbarimg >/dev/null 2>&1 || withqr=0',
+        'tp=; if [ "$withqr" = 1 ] && [ "$parallel" = 1 ]; then tesseract "$img" - -l "$lang" >"$out" 2>"$err" & tp=$!; fi',
+        'qr() { zbarimg -q -Sdisable -Sqrcode.enable "$@" "$img" 2>/dev/null; }',
+        'if [ "$withqr" = 1 ] && qr --raw -Sqrcode.binary >"$qrf"; then',
+        '  [ -n "$tp" ] && kill "$tp" 2>/dev/null; printf "%s\\n" "' + qrMarker + '"',
+        '  if command -v iconv >/dev/null 2>&1 && ! iconv -f UTF-8 -t UTF-8 <"$qrf" >/dev/null 2>&1; then qr --raw >"$qrf"',
+        '  elif [ "$(tr -cd "\\n" <"$qrf" | wc -c)" -gt 1 ]; then qr --xml -Sqrcode.binary; fi',
+        '  printf "\\n%s\\n" "' + qrDataMarker + '"; cat "$qrf"; exit 0',
+        'fi',
+        'if [ -n "$tp" ]; then wait "$tp"; else tesseract "$img" - -l "$lang" >"$out" 2>"$err"; fi; rc=$?',
+        'cat "$err"; printf "\\n%s\\n" "' + textMarker + '"; cat "$out"; exit "$rc"'
+    ].join("\n")
 
     // What went wrong, in words the user can act on.
     function describeTesseractError(exitCode, err, lang) {
@@ -525,33 +621,36 @@ PluginComponent {
         return "Tesseract failed (exit code " + exitCode + ")" + (lines.length > 0 ? ": " + lines[lines.length - 1] : ".");
     }
 
-    function runTesseract(imagePath, skipAutoCopy, cleanupFiles) {
-        if (imagePath.includes("dms_ocr_input.png")) {
-            sourceImage = imagePath;
-            imageTrigger++;
-        }
+    // Read the current image: QR codes first when withQr (see scanScript), else or without any the text.
+    function readImage(withQr, skipAutoCopy) {
+        const imagePath = sourceImage;
+        if (imagePath === "") return;
+        isScanning = true;
+        scanSeconds = 0;
         scanError = "";
 
         const lang = effectiveOcrLanguage;
-        lastScanLang = lang;
         const seq = ++scanSeq;
-        const pidFile = cacheDir + "/tesseract-" + seq + ".pid";
+        const pidFile = cacheDir + "/scan-" + seq + ".pid";
         ocrPidFile = pidFile;
-        ocrCleanup = cleanupFiles || [];
         ocrRunning = true;
 
         Proc.runCommand(
-            "run-tesseract-" + seq,
-            ["sh", "-c", tesseractScript, "sh", imagePath, lang, pidFile],
+            "ocr-scan-" + seq,
+            ["sh", "-c", scanScript, "sh", imagePath, lang, pidFile, withQr ? "1" : "0", parallelScan ? "1" : "0"],
             (stdout, exitCode) => {
-                // A newer scan replaced this one: its files and result are the newer scan's business.
+                // A newer scan or image replaced this one: its result is dropped.
                 if (seq !== scanSeq) return;
                 ocrRunning = false;
                 isScanning = false;
                 isAutoScanning = false;
-                if (Array.isArray(cleanupFiles) && cleanupFiles.length > 0) {
-                    Proc.runCommand("ocr-cleanup", ["rm", "-f"].concat(cleanupFiles), null, 0);
+                imageRead = true;
+                if (stdout.startsWith(qrMarker + "\n")) {
+                    showQrCodes(stdout, skipAutoCopy);
+                    return;
                 }
+                textRead = true;
+                lastScanLang = lang;
                 const cut = stdout.indexOf("\n" + textMarker + "\n");
                 const err = cut < 0 ? stdout : stdout.substring(0, cut);
                 const result = cut < 0 ? "" : stdout.substring(cut + textMarker.length + 2).trim();
@@ -574,7 +673,7 @@ PluginComponent {
                         translatedText = "";
                         translateError = "";
                         ToastService.showInfo("Scan complete!");
-                        const translating = translateAfterScan;
+                        const translating = autoLevel >= 3;
                         if (!skipAutoCopy && (pluginData.autoCopy ?? true) && !(translating && copyWhich === "translation")) {
                             copyToClipboard(text);
                         }
@@ -588,6 +687,30 @@ PluginComponent {
             0,
             tesseractTimeoutMs
         );
+    }
+
+    // QR codes take the place of the text: the window switches to them, and Text reads the text after all.
+    function showQrCodes(stdout, skipAutoCopy) {
+        const start = qrMarker.length + 1;
+        const separator = "\n" + qrDataMarker + "\n";
+        const cut = stdout.indexOf(separator, start);
+        const codes = cut < 0 ? [] : QrCodes.parse(stdout.substring(start, cut), stdout.substring(cut + separator.length))
+            .filter(code => code !== "");
+        if (codes.length === 0) {
+            // Codes with nothing in them: read the text instead.
+            readImage(false, skipAutoCopy);
+            return;
+        }
+        qrCodes = codes;
+        outputMaximized = false;
+        qrMode = true;
+        ToastService.showInfo(codes.length === 1 ? "QR code found." : codes.length + " QR codes found.");
+        if (!skipAutoCopy && (pluginData.autoCopy ?? true)) copyToClipboard(codes.join("\n"));
+    }
+
+    // Only web links open; anything else in a QR code (file:, intent:, ...) is only shown.
+    function openLink(text) {
+        if (QrCodes.isLink(text)) Qt.openUrlExternally(text.trim());
     }
 
     function copyToClipboard(text) {
@@ -669,10 +792,7 @@ PluginComponent {
         browserIcon: "image"
         fileExtensions: ["*.png", "*.jpg", "*.jpeg", "*.webp", "*.bmp"]
         onFileSelected: path => {
-            pluginRoot.isScanning = true;
-            pluginRoot.sourceImage = path;
-            pluginRoot.imageTrigger++;
-            pluginRoot.runTesseract(path);
+            pluginRoot.loadImage(path, []);
             close();
         }
         onDialogClosed: {
@@ -744,6 +864,7 @@ PluginComponent {
                 interval: 80
                 repeat: false
                 onTriggered: {
+                    if (pluginRoot.qrMode) return; // the text box is hidden
                     resultArea.forceActiveFocus();
                     resultArea.cursorPosition = resultArea.length;
                 }
@@ -753,10 +874,8 @@ PluginComponent {
 
             Component.onDestruction: {
                 pluginRoot.resetWindowState();
-                if (!pluginRoot.isSaving && pluginRoot.pluginData && !(pluginRoot.pluginData.keepResults ?? true)) {
-                    resultText = "";
-                    translatedText = "";
-                    sourceImage = "";
+                if (!pluginRoot.isSaving && !pluginRoot.isScanning && pluginRoot.pluginData && !(pluginRoot.pluginData.keepResults ?? true)) {
+                    pluginRoot.setImage("", []);
                 }
             }
 
@@ -787,7 +906,8 @@ PluginComponent {
                         }
                     }
 
-                    // What is going on, and the one Stop button for all of it (scan and translation).
+                    // What is going on, the Text | QR codes switch when the image has QR codes, and the one Stop
+                    // button for all of it (scan and translation).
                     Row {
                         width: parent.width
                         height: stopButton.height
@@ -795,6 +915,7 @@ PluginComponent {
 
                         StyledText {
                             width: parent.width - stopButton.width - Theme.spacingS
+                                - (modeSwitch.visible ? modeSwitch.width + Theme.spacingS : 0)
                             anchors.verticalCenter: parent.verticalCenter
                             elide: Text.ElideRight
                             font.pixelSize: Theme.fontSizeSmall
@@ -806,6 +927,23 @@ PluginComponent {
                                 if (pluginRoot.isTranslating)
                                     parts.push("Translating" + (pluginRoot.translateProgress !== "" ? " · " + pluginRoot.translateProgress : "") + " · " + pluginRoot.translateSeconds + " s");
                                 return parts.join("  ·  ");
+                            }
+                        }
+
+                        // Single selection: DButtonGroup only reports the click, currentIndex follows qrMode.
+                        DButtonGroup {
+                            id: modeSwitch
+                            visible: pluginRoot.qrCodes.length > 0
+                            anchors.verticalCenter: parent.verticalCenter
+                            size: "small"
+                            checkEnabled: false
+                            model: [
+                                { text: "Text", icon: "text_fields", tooltip: "Read and translate the text in the image" },
+                                { text: pluginRoot.qrCodes.length > 1 ? pluginRoot.qrCodes.length + " QR codes" : "QR code", icon: "qr_code" }
+                            ]
+                            currentIndex: pluginRoot.qrMode ? 1 : 0
+                            onSelectionChanged: (index, selected) => {
+                                if (selected) pluginRoot.setQrMode(index === 1);
                             }
                         }
 
@@ -977,13 +1115,7 @@ PluginComponent {
                                     width: 32
                                     height: 32
                                     iconName: "delete"
-                                    onClicked: {
-                                        pluginRoot.sourceImage = ""
-                                        pluginRoot.resultText = ""
-                                        pluginRoot.translatedText = ""
-                                        pluginRoot.translateError = ""
-                                        pluginRoot.lastTranslateKey = ""
-                                    }
+                                    onClicked: pluginRoot.setImage("", [])
                                     enabled: (pluginRoot.sourceImage !== "" || pluginRoot.resultText !== "") && !pluginRoot.isScanning
                                     backgroundColor: Theme.errorContainer
                                     textColor: Theme.error
@@ -1027,10 +1159,169 @@ PluginComponent {
                                     textColor: Theme.surfaceText
                                 }
                             }
+
+                            // How far the three buttons above (and a drop on the pill) go by themselves.
+                            Column {
+                                width: parent.width
+                                spacing: Theme.spacingXS
+
+                                StyledText {
+                                    width: parent.width
+                                    elide: Text.ElideRight
+                                    font.pixelSize: Theme.fontSizeSmall
+                                    color: Theme.surfaceVariantText
+                                    text: "Auto: " + pluginRoot.autoLevelNames[pluginRoot.autoLevel - 1] + " · "
+                                        + pluginRoot.autoLevelHelp[pluginRoot.autoLevel - 1]
+                                }
+
+                                DSlider {
+                                    id: autoSlider
+                                    width: parent.width
+                                    minimum: 1
+                                    maximum: 3
+                                    step: 1
+                                    showValue: false
+                                    showStops: true
+                                    // The window scrolls: the wheel over the slider must not change it.
+                                    wheelEnabled: false
+                                    onSliderValueChanged: newValue => pluginRoot.setAutoLevel(newValue)
+
+                                    Binding {
+                                        target: autoSlider
+                                        property: "value"
+                                        value: pluginRoot.autoLevel
+                                    }
+                                }
+
+                                Item {
+                                    width: parent.width
+                                    height: Math.ceil(Theme.fontSizeSmall * 1.5)
+
+                                    Repeater {
+                                        model: pluginRoot.autoLevelNames
+
+                                        delegate: StyledText {
+                                            readonly property bool current: index + 1 === pluginRoot.autoLevel
+                                            // Under the first stop, the middle one and the last one.
+                                            x: index === 0 ? 0 : index === 1 ? (parent.width - width) / 2 : parent.width - width
+                                            text: modelData
+                                            font.pixelSize: Theme.fontSizeSmall
+                                            font.weight: current ? Font.Bold : Font.Normal
+                                            color: current ? Theme.primary : Theme.surfaceVariantText
+
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                anchors.margins: -Theme.spacingXS
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: pluginRoot.setAutoLevel(index + 1)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        // The QR codes, in place of the text and the translation.
+                        Column {
+                            visible: pluginRoot.qrMode
+                            width: (parent.width - Theme.spacingM * 2) / 3 * 2 + Theme.spacingM
+                            spacing: Theme.spacingM
+
+                            StyledRect {
+                                width: parent.width
+                                height: pluginRoot.boxHeight
+                                radius: Theme.cornerRadius
+                                color: Theme.surfaceContainer
+                                border.color: Theme.outlineVariant
+                                border.width: 1
+
+                                DFlickable {
+                                    anchors.fill: parent
+                                    anchors.margins: Theme.spacingM
+                                    contentWidth: width
+                                    contentHeight: qrList.implicitHeight
+                                    clip: true
+
+                                    Column {
+                                        id: qrList
+                                        width: parent.width
+                                        spacing: Theme.spacingS
+
+                                        Repeater {
+                                            model: pluginRoot.qrCodes
+
+                                            delegate: StyledRect {
+                                                id: qrCard
+                                                readonly property bool link: QrCodes.isLink(modelData)
+                                                width: qrList.width
+                                                height: qrEntry.implicitHeight + Theme.spacingM * 2
+                                                radius: Theme.cornerRadius
+                                                color: Theme.surfaceContainerHigh
+
+                                                Column {
+                                                    id: qrEntry
+                                                    anchors.left: parent.left
+                                                    anchors.right: parent.right
+                                                    anchors.top: parent.top
+                                                    anchors.margins: Theme.spacingM
+                                                    spacing: Theme.spacingS
+
+                                                    StyledText {
+                                                        text: (pluginRoot.qrCodes.length > 1 ? "QR code " + (index + 1) : "QR code")
+                                                            + (qrCard.link ? " · link" : "")
+                                                        font.pixelSize: Theme.fontSizeSmall
+                                                        font.weight: Font.Medium
+                                                        color: Theme.surfaceVariantText
+                                                    }
+
+                                                    TextEdit {
+                                                        width: parent.width
+                                                        text: modelData
+                                                        readOnly: true
+                                                        selectByMouse: true
+                                                        wrapMode: TextEdit.WrapAtWordBoundaryOrAnywhere
+                                                        font.pixelSize: Theme.fontSizeMedium
+                                                        color: Theme.surfaceText
+                                                    }
+
+                                                    Row {
+                                                        spacing: Theme.spacingS
+
+                                                        DButton {
+                                                            text: "Copy"
+                                                            iconName: "content_copy"
+                                                            onClicked: pluginRoot.copyToClipboard(modelData)
+                                                            backgroundColor: Theme.primaryContainer
+                                                            textColor: Theme.primary
+                                                        }
+
+                                                        DButton {
+                                                            visible: qrCard.link
+                                                            text: "Open link"
+                                                            iconName: "open_in_new"
+                                                            onClicked: pluginRoot.openLink(modelData)
+                                                            backgroundColor: Theme.surfaceContainerHighest
+                                                            textColor: Theme.surfaceText
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            StyledText {
+                                width: parent.width
+                                text: "Text, next to Stop, reads the image's text with Tesseract" + (pluginRoot.autoLevel >= 3 ? " and translates it." : ".")
+                                wrapMode: Text.WordWrap
+                                font.pixelSize: Theme.fontSizeSmall
+                                color: Theme.surfaceVariantText
+                            }
                         }
 
                         Column {
-                            visible: !pluginRoot.outputMaximized
+                            visible: !pluginRoot.outputMaximized && !pluginRoot.qrMode
                             width: (parent.width - Theme.spacingM * 2) / 3
                             spacing: Theme.spacingM
 
@@ -1083,9 +1374,9 @@ PluginComponent {
                                 spacing: Theme.spacingS
 
                                 DButton {
-                                    text: "Re-scan"
+                                    text: pluginRoot.imageRead ? "Re-scan" : "Scan"
                                     width: (parent.width - Theme.spacingS * 2) / 3
-                                    iconName: "refresh"
+                                    iconName: pluginRoot.imageRead ? "refresh" : "document_scanner"
                                     onClicked: pluginRoot.rescan()
                                     enabled: pluginRoot.sourceImage !== "" && (!pluginRoot.isScanning || pluginRoot.ocrRunning)
                                     backgroundColor: Theme.surfaceContainerHighest
@@ -1124,6 +1415,7 @@ PluginComponent {
                         }
 
                         Column {
+                            visible: !pluginRoot.qrMode
                             width: pluginRoot.outputMaximized ? parent.width : (parent.width - Theme.spacingM * 2) / 3
                             spacing: Theme.spacingM
 

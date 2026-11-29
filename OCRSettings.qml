@@ -136,10 +136,11 @@ PluginSettings {
         SectionTitle { 
             text: I18n.trFor("ocrTranslate", "Behavior")
             icon: "settings" 
-            showReset: autoCopy.isDirty || fixThaiSpacing.isDirty || keepResults.isDirty || showPopout.isDirty || showHints.isDirty
+            showReset: autoCopy.isDirty || fixThaiSpacing.isDirty || parallelScan.isDirty || keepResults.isDirty || showPopout.isDirty || showHints.isDirty
             onResetClicked: {
                 autoCopy.resetToDefault();
                 fixThaiSpacing.resetToDefault();
+                parallelScan.resetToDefault();
                 keepResults.resetToDefault();
                 showPopout.resetToDefault();
                 showHints.resetToDefault();
@@ -160,6 +161,16 @@ PluginSettings {
             settingKey: "fixThaiSpacing"
             label: "Remove spaces inside Thai words"
             defaultValue: true
+        }
+
+        Separator { leftMargin: Theme.spacingM; rightMargin: Theme.spacingM }
+
+        ToggleSettingPlus {
+            id: parallelScan
+            settingKey: "parallelScan"
+            label: "Read text and QR codes at the same time"
+            description: "Off: the text is read only once no QR code was found, which saves power. On: text is ready about 0.2 s sooner, but Tesseract also starts on images with a QR code, and is stopped when the code turns up."
+            defaultValue: false
         }
 
         Separator { leftMargin: Theme.spacingM; rightMargin: Theme.spacingM }
@@ -223,10 +234,14 @@ PluginSettings {
             defaultValue: "en"
         }
 
-        ToggleSettingPlus {
-            settingKey: "translateAfterScan"
-            label: "Translate after every scan"
-            defaultValue: true
+        // Same key as the slider in the window. Before it, "Translate after every scan" off meant 2.
+        SliderSetting {
+            settingKey: "autoLevel"
+            label: "After a capture or an image"
+            description: "How far Capture, Clipboard, Open image and a drop on the bar icon go by themselves; also the slider in the window. 1: show the image (Scan reads it). 2: read QR codes, else the text. 3: read and translate the text. Typed or pasted text follows Translate while typing."
+            minimum: 1
+            maximum: 3
+            defaultValue: root.pluginService && root.loadValue("translateAfterScan", true) === false ? 2 : 3
         }
 
         ToggleSettingPlus {
@@ -238,7 +253,7 @@ PluginSettings {
         SelectionSetting {
             settingKey: "copyWhich"
             label: "Auto-copy"
-            description: "Which text goes to the clipboard after a scan when translating after every scan."
+            description: "Which text goes to the clipboard after a scan that is translated (slider at 3)."
             options: [
                 { label: "Translation", value: "translation" },
                 { label: "Scanned text", value: "original" }
@@ -289,7 +304,8 @@ PluginSettings {
                 I18n.trFor("ocrTranslate", "<b>Left-click</b> the pill to start a new screen scan."),
                 I18n.trFor("ocrTranslate", "<b>Right-click</b> the pill to perform a quick scan or open results."),
                 I18n.trFor("ocrTranslate", "Dropping an <b>image</b> onto the pill will scan it for text."),
-                I18n.trFor("ocrTranslate", "Scanned text is automatically copied to the <b>clipboard</b>.")
+                I18n.trFor("ocrTranslate", "Scanned text is automatically copied to the <b>clipboard</b>."),
+                "An image with a <b>QR code</b> shows the code's content; <b>Text</b> next to Stop reads the image's text anyway."
             ]
         }
     }

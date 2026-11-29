@@ -1,8 +1,8 @@
 {
   "id": "ocrTranslate",
   "name": "OCR Translate",
-  "description": "Read text from the screen, the clipboard or an image with Tesseract, and translate it with a local model on an Ollama-compatible server",
-  "version": "3.1.0",
+  "description": "Read text and QR codes from the screen, the clipboard or an image (Tesseract, zbar), and translate the text with a local model on an Ollama-compatible server",
+  "version": "3.2.0",
   "license": "MIT",
   "author": "MiX (iNViTiON), based on OCR Scanner by Loc Huynh",
   "icon": "document_scanner",
